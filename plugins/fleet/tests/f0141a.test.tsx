@@ -139,7 +139,9 @@ test("an instance's session start registers its six tools at once (one wait, not
   const w = await instance($, on)
   expect(w.tools.map(t => t.name).sort()).toEqual(['confirm', 'decide', 'run', 'send', 'slot', 'taste'])
   expect(w.registering.peak).toBe(6)
-  expect(w.tools.find(t => t.name === 'confirm')?.isDeferred).toBe(true)
+  // 0.15.1: the ones few instances call wait for the model's tool search (a role whose tools list ToolSearch); decide,
+  // which every role uses, and taste, whose description says when to use it, are there from the first request
+  expect(Object.fromEntries(w.tools.map(t => [t.name, !!t.isDeferred]))).toEqual({ confirm: true, decide: false, run: true, send: true, slot: true, taste: false })
 })
 
 test("the person's session registers taste and confirm together, and nothing an instance has", WITH_SESSIONS, async ($, on) => {

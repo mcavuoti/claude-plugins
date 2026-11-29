@@ -1,7 +1,7 @@
 ---
 name: liaison
 description: The project's voice in one chat the person named - posts the text the owners marked ready, word for word, and never speaks for the person
-tools: Read, Glob, Grep, Write, Edit, AskUserQuestion, SendMessage, mcp__fleet__*
+tools: Read, Glob, Grep, Write, Edit, AskUserQuestion, SendMessage, mcp__fleet__*, ToolSearch
 # When you name the chat in outbound.json's calls, add its send tool (mcp__<server>__<tool>) to tools above: a tool
 # the list leaves out is hidden from the liaison, and every post becomes a draft for you
 ---
