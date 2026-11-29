@@ -94,6 +94,41 @@ test('a permission prompt found by the verdict (tool.check), an organisation’s
   expect(json(w, `${HB}/state.json`).waitingOn).toBe(null)
 })
 
+// Found by the sub-agent probe (29/11): a helper's permission prompt waits in the lead's view with nobody at it, and
+// the heartbeat said nothing, so the row had no mark. A helper's prompt is the instance's: marked, and settled by the
+// helper's own call or turn
+test("a helper's permission prompt is the instance's too: the heartbeat says so, naming the helper; its own call settles it, the main thread's doesn't", { plugins: [SKIPPER, FAKE_SESSIONS], timeoutMs: 30000 }, async ($, on) => {
+  const w = await instance($, on, o => {
+    o('tool.check', () => ({ decision: 'ask' }))
+    o('tool.call', () => ({ result: 'ok' }))
+  })
+  await tick(w)
+  await $.tool.check({ tool: 'Bash', input: { command: 'make' }, tool_use_id: 'h1', agentId: 'a1', approver: 'person' } as any)
+  await tick(w, 1100)
+  expect(json(w, `${HB}/state.json`)).toMatchObject({ waitingOn: { kind: 'permission', tool: "Bash, a helper's" } })
+  // The main thread's call doesn't answer the helper's prompt
+  await $.tool.call({ tool: 'Read', file_path: `${ROOT}/notes/n1.md` } as any)
+  await tick(w, 1100)
+  expect(json(w, `${HB}/state.json`).waitingOn).toMatchObject({ kind: 'permission' })
+  // The helper's own call does
+  await $.tool.call({ tool: 'Bash', command: 'make', tool_use_id: 'h1', agentId: 'a1' } as any)
+  await tick(w, 1100)
+  expect(json(w, `${HB}/state.json`).waitingOn).toBe(null)
+})
+
+test("a helper's permission prompt is settled by the helper's turn ending too (it was refused, or it gave up)", { plugins: [SKIPPER, FAKE_SESSIONS], timeoutMs: 30000 }, async ($, on) => {
+  const w = await instance($, on, o => {
+    o('tool.check', () => ({ decision: 'ask' }))
+  })
+  await tick(w)
+  await $.tool.check({ tool: 'Bash', input: { command: 'make' }, tool_use_id: 'h2', agentId: 'a2', approver: 'person' } as any)
+  await tick(w, 1100)
+  expect(json(w, `${HB}/state.json`).waitingOn).toMatchObject({ kind: 'permission' })
+  await $.turn.complete({ turnId: 'th', agentId: 'a2', answer: 'it was refused', reason: 'answer' } as any)
+  await tick(w, 1100)
+  expect(json(w, `${HB}/state.json`).waitingOn).toBe(null)
+})
+
 test('in auto mode a plain ask goes to its classifier, not to the person: no permission prompt is marked', WITH_SESSIONS, async ($, on) => {
   const w = await instance($, on, o => {
     o('tool.check', () => ({ decision: 'ask' }))

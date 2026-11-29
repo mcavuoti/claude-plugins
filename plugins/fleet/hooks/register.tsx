@@ -7507,6 +7507,10 @@ let turnFailed: { at: number; why: string } | null = null
 // permission prompt it waits on now (classic.PermissionRequest, until its tool ran or was refused, or the turn ended)
 let permissionMode: string | null = null
 let permissionWait: { kind: 'permission'; tool: string; at: number } | null = null
+/** Whose prompt it is when tool.check found it: the call (tool_use_id) and the helper (agentId), or null for the main
+ * thread's. A helper's prompt waits in the lead's view as the main thread's does, and is settled by its own call or
+ * turn, never by the main thread's */
+let permissionCall: { id: string; agent: string | null } | null = null
 // The main thread's tool calls in flight (parallel calls each), for the heartbeat: the oldest says which one may hang
 const callsInFlight = new Map<number, { tool: string; since: number }>()
 let callSeq = 0
@@ -7865,10 +7869,18 @@ async function configuredMode($: any): Promise<string | null> {
   return settingsMode ?? null
 }
 
+/** Whether this tool call settles the prompt waited on: the call that waited (by its id), or, for a prompt of the main
+ * thread's, any call of the main thread's */
+function settlesPrompt(e: { agentId?: unknown; tool_use_id?: unknown }): boolean {
+  if (permissionCall && e.tool_use_id !== undefined && String(e.tool_use_id) === permissionCall.id) return true
+  return e.agentId === undefined && !permissionCall?.agent
+}
+
 /** The permission prompt was answered (its tool ran or was refused, or the turn ended): the heartbeat says so at once */
 async function promptAnswered($: any) {
   if (!permissionWait) return
   permissionWait = null
+  permissionCall = null
   await heartbeat($)
 }
 
@@ -14444,10 +14456,12 @@ export const register: Register = on => {
       // fleet's own call refused by the permission check: it never ran
       if (e.tool_use_id && ownInFlight.has(String(e.tool_use_id)) && r?.decision === 'deny') ownRefused.add(String(e.tool_use_id))
       if (e.ceiling === 'ask' && e.tool) orgAsk.add(String(e.tool))
-      if (r?.decision === 'ask' && e.tool_use_id && e.agentId === undefined && e.approver === 'person' && jobRef && myInstance && !permissionWait) {
+      if (r?.decision === 'ask' && e.tool_use_id && e.approver === 'person' && jobRef && myInstance && !permissionWait) {
         const mode = permissionMode ?? (await configuredMode($))
         if (e.ceiling === 'ask' || !NO_PROMPT_MODES.has(mode ?? '')) {
-          permissionWait = { kind: 'permission', tool: String(e.tool).slice(0, 80), at: await $.clock.now() }
+          const helper = e.agentId === undefined ? null : String(e.agentId)
+          permissionWait = { kind: 'permission', tool: `${String(e.tool).slice(0, 80)}${helper ? ", a helper's" : ''}`, at: await $.clock.now() }
+          permissionCall = { id: String(e.tool_use_id), agent: helper }
           bg(heartbeat($))
         }
       }
@@ -14597,7 +14611,7 @@ export const register: Register = on => {
       if (reason === 'error') turnFailed = { at: await $.clock.now(), why: cut(String(e.answer ?? '').trim() || 'an API error ended it', 160) }
       else if (reason === 'answer') turnFailed = null
     }
-    if (e.agentId === undefined && permissionWait) bg(promptAnswered($))
+    if (permissionWait && (e.agentId === undefined || (permissionCall?.agent !== null && permissionCall?.agent === String(e.agentId)))) bg(promptAnswered($))
     // Idle again whatever the timers are (a copy reloaded mid-turn starts them only later): a busy left set would hold
     // every delivery and nudge of this session
     if (e.agentId === undefined) {
@@ -14831,7 +14845,7 @@ export const register: Register = on => {
     const answered = (r: any) => (e.agentId === undefined && next.origin?.plugin !== 'fleet' && !['Read', 'Write', 'Edit', 'NotebookEdit', 'Bash'].includes(tool) ? withAnswers($, r) : r)
     if (!tool.startsWith('mcp__') || tool.startsWith('mcp__fleet__')) {
       const r = await under(below(mr), next(e))
-      if (permissionWait && e.agentId === undefined) bg(promptAnswered($))
+      if (permissionWait && settlesPrompt(e)) bg(promptAnswered($))
       return answered(r)
     }
     await locate($)
@@ -14842,7 +14856,7 @@ export const register: Register = on => {
       if (stale) return { deny: stale }
     }
     const r: any = await under(below(mr), next(e))
-    if (permissionWait && e.agentId === undefined) bg(promptAnswered($))
+    if (permissionWait && settlesPrompt(e)) bg(promptAnswered($))
     if (gate.outside && r && !r.isError && r.deny === undefined) bg(markOutside($, gate.outside))
     return answered(r)
   })).catch(($, e, next) => (next.called ? next(e) : (heldOnError(e) ?? next(e))))
