@@ -58,8 +58,8 @@ export type World = {
   usage: { value: any }
   // What another mod draws in the band above the prompt, in a row of its own: nothing, or a line
   band: { value: string }
-  // The start of the session's transcript (WorldOptions.transcript), which a test can change
-  transcript: { value: string | undefined }
+  // The agent the session runs as (WorldOptions.agent), which a test can change
+  agent: { value: string | undefined }
   // A file read that answers only once its promise resolves, by path (a slow disk, or a start held up at that step)
   readsHeld: Map<string, Promise<void>>
   // The folder of each session's transcript's first row (where it started), by session id: none by default
@@ -113,9 +113,9 @@ export type WorldOptions = {
   store?: Record<string, unknown>
   placed?: boolean
   env?: Record<string, string>
-  // The start of this session's transcript (~/.claude/projects/*/<id>.jsonl); none: there's no transcript yet
-  transcript?: string
-  // What uname -s answers, which picks the platform (Darwin by default)
+  // The agent this session runs as, as $.session.info() says it; none: it runs as no agent
+  agent?: string
+  // The system Claude runs on, which picks the platform: Darwin (the default) or Linux
   system?: string
   // What the plugins beneath answer to classic.SessionStart (nothing by default)
   sessionStart?: Record<string, unknown>
@@ -154,7 +154,7 @@ export function world(on: On, options: WorldOptions = {}): World {
   const panes: any[] = []
   const usage = { value: { context: { percent: 10 }, rateLimits: [] } as any }
   const band = { value: '' }
-  const transcript = { value: options.transcript }
+  const agent = { value: options.agent }
   const readsHeld = new Map<string, Promise<void>>()
   const starts = new Map<string, string>()
   const bgError = { value: '' }
@@ -247,6 +247,9 @@ export function world(on: On, options: WorldOptions = {}): World {
   on('session.root', () => ({ value: root.value }))
   on('session.cwd', () => ({ value: cwd.value }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.info', () => ({
+    value: { transcriptPath: '', platform: (options.system ?? 'Darwin') === 'Darwin' ? 'macos' : 'linux', ...(agent.value ? { agentType: agent.value } : {}) } as any,
+  }))
   on('session.usage', () => ({ value: usage.value }))
   on('session.version', () => ({ value: { version: '2.1.316' } as any }))
   on('session.messages', () => ({ value: [] as any }))
@@ -376,15 +379,12 @@ export function world(on: On, options: WorldOptions = {}): World {
       const answer = () => (installedFail.value ? { value: { exitCode: 127, stdout: '', stderr: 'timed out', isStdoutTruncated: false, isStderrTruncated: false } } : ok(argv[1] === '--version' ? '2.1.316 (Claude Code)' : plugins.value))
       return installedLate.value > 0 ? clock.sleep(installedLate.value).then(answer) : answer()
     }
-    if (argv[0] === '/bin/sh' && String(argv[2]).includes('uname')) return ok(`${options.system ?? 'Darwin'}|`)
     if (argv[0] === '/bin/sh' && String(argv[2]).includes('command -v xprop')) return ok(`${options.display ?? ':0'}|${options.xpropPath ?? '/usr/bin/xprop'}`)
     if (argv[0] === '/bin/sh' && String(argv[2]) === 'command -v python3') return options.python ? ok(`${options.python}\n`) : failed()
     // The first row with a cwd of each session's transcript (firstCwds): the ones starts has, by session id
     if (argv[0] === '/bin/sh' && String(argv[2]).includes(`'"cwd":"'`)) {
       return ok(argv.slice(5).filter(id => starts.has(id)).map(id => `${id}\t${JSON.stringify({ type: 'user', cwd: starts.get(id) })}\n`).join(''))
     }
-    // The transcript's first row (readAgent)
-    if (argv[0] === '/bin/sh' && String(argv[2]).includes('.jsonl')) return transcript.value === undefined ? failed() : ok(transcript.value)
     return ok()
   })
   on('command.register', (_, e) => {
@@ -434,7 +434,7 @@ export function world(on: On, options: WorldOptions = {}): World {
     notifies.push(String(e.text))
     return { value: notifyAnswer.value }
   })
-  return { files, write, opens, registered, clock, id, panes, store, storeKeys, namespace, storeLock, runs, runAt, cwds, envs, dirs, made, root, cwd, toasts, usage, band, transcript, readsHeld, starts, bgError, memory, ps, terminal, terminalLate, frontApp, idle, locked, xprop, gone, startedAt, agentsGate, agentsFail, plugins, installedFail, installedLate, pushes, notifies, pushAnswer, notifyAnswer, focusLanded, scrolled }
+  return { files, write, opens, registered, clock, id, panes, store, storeKeys, namespace, storeLock, runs, runAt, cwds, envs, dirs, made, root, cwd, toasts, usage, band, agent, readsHeld, starts, bgError, memory, ps, terminal, terminalLate, frontApp, idle, locked, xprop, gone, startedAt, agentsGate, agentsFail, plugins, installedFail, installedLate, pushes, notifies, pushAnswer, notifyAnswer, focusLanded, scrolled }
 }
 
 // The panel's focus ring as Claude keeps it, for a test that presses the arrows in a mounted panel: by position, not by

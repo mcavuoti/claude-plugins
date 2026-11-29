@@ -24,9 +24,7 @@ import type {
 import {
   HEARTBEAT_FRESH_MS,
   abbreviate,
-  AGENT_ROW,
   agentFromFlags,
-  agentFromTranscript,
   assignChange,
   formatUsd,
   limitsText,
@@ -64,6 +62,7 @@ import {
   askRejection,
   UNSHOWN,
   reconcilePins,
+  startTimes,
   adoptAutoPins,
   keepPluginPins,
   pluginPinChange,
@@ -300,7 +299,7 @@ let projectRows: Row[] = []
 // The sections (sections.json) as the last refresh read them, and why they couldn't be read (shown as the notice)
 let sectionsNow: SectionsView = NO_SECTIONS
 let sectionsProblem = ''
-// The agent this session runs as (`claude --agent`), read once per session id from its transcript (agentFor)
+// The agent this session runs as (`claude --agent`), as Claude says it (readAgent), and the session id it was read for
 let myAgent: string | null = null
 let agentFor = ''
 // The f filter: on (the person's choice, shared by every session through the store key waitingOnly) and who's in it
@@ -348,9 +347,23 @@ let installedVersion = ''
 // (platformChosen); a $.sessions method called before it chooses it then (ownPlatform), the same way
 let platform: Platform = macos
 let platformChosen = false
+// The system Claude says it runs on, asked of Claude itself (no process started); '' when it doesn't say
+async function systemNow($: any): Promise<string> {
+  try {
+    return String((await $.session.info())?.platform ?? '')
+  } catch {
+    return ''
+  }
+}
+
+// A test session that asks for the Linux code on a Mac (SESSIONS_PORTABLE=1 in its --settings env)
+async function portableNow($: any): Promise<boolean> {
+  return String((await $.env.get('SESSIONS_PORTABLE')) ?? '') === '1'
+}
+
 async function ownPlatform($: any): Promise<Platform> {
   if (!platformChosen) {
-    platform = await choosePlatform(sys($))
+    platform = await choosePlatform(sys($), await systemNow($), await portableNow($))
     platformChosen = true
   }
   return platform
@@ -391,6 +404,9 @@ let seenCheck = true
 let reloadTriedFor = ''
 let watchRefusedFor = ''
 const startProblems: string[] = []
+// How long each step of the start took, in order, and from the start to the panel being asked for (0: not yet)
+const startSteps: { name: string; ms: number }[] = []
+let startToPanel = 0
 
 // ---- Push (watch.ts, leader.ts) ----
 // Where the watched files are; the sessions as Claude's files show them (null until the mod starts); live: the engine
@@ -4785,15 +4801,66 @@ function peerRow(sessionId: string, carried: Record<string, unknown> = {}): Row 
   }
 }
 
+// A stopped background session the person goes to is woken before the window moves (claude respawn), and the window
+// switches once its panel answers. Left to `claude attach`, the wake is shown in the window instead, one screen after
+// another: "Waking session…" over the last frame, "Session is starting, showing its transcript until then", the
+// session with no panel yet, then its panel (0.9 s for a small session on a fast machine, seconds for a long one).
+// Meanwhile the person stays where they are, told once what's coming. What says it's ready is its heartbeat, written
+// since the wake was asked (its new process's mod is up, a moment before its panel opens): one small file, looked at
+// every WAKE_POLL_MS while the respawn command still runs, with no listing of sessions. A session with no mod never
+// writes one: the window goes WAKE_PANEL_MS after the respawn command ended well (it ends once the session runs), at
+// once when it failed, and WAKE_SHOW_MS after the ask whatever happened; Claude shows the rest. One wake at a time:
+// another switch asked meanwhile takes the window, and the woken session just stays running (false)
+const WAKE_SHOW_MS = 20000
+const WAKE_PANEL_MS = 3000
+const WAKE_POLL_MS = 50
+let wakingFor = ''
+async function wakeBeforeSwitch($: any, f: Row): Promise<boolean> {
+  if (!f.id) return true
+  const id = f.id
+  wakingFor = f.sessionId
+  $.ui.toast(`Waking “${f.title}”: this window goes to it once it runs`)
+  const from = await $.clock.now()
+  let ended = 0
+  let failed = false
+  bg(
+    (async () => {
+      const done = await run($, [claude, 'respawn', id])
+      if (done.exitCode === 0) ended = await $.clock.now()
+      else failed = true
+      debugLine($, `switch: “${f.title}” was stopped, respawn ${failed ? 'failed' : `ended after ${ended - from} ms`}`)
+      await invalidateList($)
+    })(),
+  )
+  let why = ''
+  while (!why) {
+    await $.clock.sleep(WAKE_POLL_MS)
+    if (wakingFor !== f.sessionId) return false
+    const now = await $.clock.now()
+    const beat = (await readHeartbeats($, [f.sessionId]))[f.sessionId]
+    if (beat && beat.at >= from) why = `its panel answers after ${now - from} ms`
+    else if (failed) why = 'the respawn failed'
+    else if (ended && now - ended >= WAKE_PANEL_MS) why = `it runs, and no panel answered in ${WAKE_PANEL_MS} ms`
+    else if (now - from >= WAKE_SHOW_MS) why = `nothing came in ${WAKE_SHOW_MS} ms`
+  }
+  debugLine($, `switch: “${f.title}”: ${why}; the window goes to it`)
+  bg(requestRefresh($, false))
+  return wakingFor === f.sessionId
+}
+
 // Switches the front window to another session. With notifyFocus set to false, the target isn't told you arrived
 // (when it's about to show a question, or when it'll take the keyboard itself afterwards). From a window opened with
 // ccc, by what its launcher publishes (switchByLaunchers: one file, no ps of every process, no question to Terminal);
 // else one ps serves the whole switch (which window is this one, which shows the target, the viewer to close). Nothing
-// waits before the viewer is told to end or closed: the notice that tells the target you arrived and this panel's
-// release of the keyboard go once the window went (the target takes the keyboard with no window attached too, and
-// gets it when the window attaches)
+// waits before the viewer is told to end or closed, but a stopped target's wake (wakeBeforeSwitch): the notice that
+// tells the target you arrived and this panel's release of the keyboard go once the window went (the target takes the
+// keyboard with no window attached too, and gets it when the window attaches)
 async function jump($: any, f: Row, notifyFocus = true): Promise<boolean> {
   if (f.current) return false
+  // A stopped one is woken first; a switch asked while that waits takes the window instead
+  if (f.background && f.color === 'gray') {
+    if (!(await wakeBeforeSwitch($, f))) return false
+  } else wakingFor = ''
   // If the jump was made with the keyboard in the panel (Enter), the target session receives you with the focus on its
   // panel ('focus'); made without it (a click on the row), the keyboard stays where it is and the target only marks
   // what it answered seen ('seen'). Either way you're looking at it now. When leaving, this session's panel releases
@@ -5565,17 +5632,16 @@ function truncate(text: string, width: number): string {
   return chars.length <= width ? text : `${chars.slice(0, Math.max(1, width - 1)).join('')}…`
 }
 
-// The agent this session runs as: its transcript's agent-setting rows (agentFromTranscript), from
-// ~/.claude/projects/<folder>/<sessionId>.jsonl, with grep (no model, no tokens). Once per session id (until the
-// transcript exists, on every beat). After /clear the new transcript doesn't name the agent: rebind carries a known one
-// over
+// The agent this session runs as, as Claude says it ($.session.info's agentType: there from session.start, in a
+// background session too, and the same after /clear and after a restart; checked on 2.1.332). A call inside Claude,
+// with no process started, made with the chores; where it fails, what was known stays
 async function readAgent($: any) {
-  if (!myId || !home || agentFor === myId) return
-  const script = 'for f in "$1"/*/"$2".jsonl; do if [ -f "$f" ]; then grep -e "^$3" "$f" | tail -n 3; exit 0; fi; done; exit 1'
-  const r = await runSafe($, ['/bin/sh', '-c', script, 'sh', `${home}/.claude/projects`, myId, AGENT_ROW])
-  if (r.exitCode !== 0) return
-  agentFor = myId
-  myAgent = agentFromTranscript(r.stdout)
+  if (!myId) return
+  try {
+    const agent = (await $.session.info())?.agentType
+    myAgent = typeof agent === 'string' && agent ? agent : null
+    agentFor = myId
+  } catch {}
 }
 
 // Each session publishes its model and the % of context used (the same as the status line), the agent it runs as, its
@@ -5976,9 +6042,8 @@ async function rebind($: any) {
   myId = id
   debugLine($, `rebind: ${old} → ${id}`)
   // The short id stays what the official list says (myShortId): the refresh below sets it. The process runs as the same
-  // agent, but the new conversation's transcript doesn't say so (no agent-setting row after /clear): a known agent
-  // carries over; with none, the new transcript is read
-  if (agentFor === old && myAgent) agentFor = id
+  // agent: what's known carries over to the new id until the chores ask again
+  if (agentFor === old) agentFor = id
   const previous = await readState($, old)
   const existing = await readState($, id)
   const now = await $.clock.now()
@@ -6160,6 +6225,7 @@ async function statusText($: any): Promise<string> {
   const apart = await apartText($)
   if (apart) lines.push(apart)
   if (startProblems.length) lines.push(`Start problems: ${startProblems.join('; ')}`)
+  if (startSteps.length) lines.push(startTimes(startSteps, startToPanel))
   // A requirement: its own watch (where no SessionStart comes), ccc and the token usage run on it
   if (!(await usablePython($))) {
     lines.push("Problem: python3 isn't usable here, and the plugin needs it (its own file watch where no SessionStart reaches it, ccc, token usage): install it (on a Mac, the developer tools: xcode-select --install)")
@@ -6844,6 +6910,7 @@ async function start($: any) {
     startedAt = await $.clock.now()
   } catch {}
   const step = async (name: string, body: () => Promise<unknown>) => {
+    const began = await $.clock.now()
     try {
       await body()
       debugLine($, `start (${startedVia}): ${name}`)
@@ -6851,6 +6918,9 @@ async function start($: any) {
       startProblems.push(`${name}: ${String(err).slice(0, 200)}`)
       debugLine($, `start (${startedVia}): ${name} failed: ${String(err).slice(0, 200)}`)
     }
+    const ended = await $.clock.now()
+    startSteps.push({ name, ms: ended - began })
+    if (name === 'panel') startToPanel = ended - startedAt
   }
   await step('session id', async () => {
     myId = String(await $.session.id())
@@ -6897,7 +6967,7 @@ async function start($: any) {
     const fixed = await $.env.get('SESSIONS_CLAUDE')
     const which = fixed ? { exitCode: 0, stdout: fixed } : await runSafe($, ['/bin/sh', '-lc', 'command -v claude'])
     if (which.exitCode === 0 && which.stdout.trim()) claude = which.stdout.trim()
-    platform = await choosePlatform(sys($))
+    platform = await choosePlatform(sys($), await systemNow($), await portableNow($))
     platformChosen = true
     try {
       modVersion = String(JSON.parse(await fsRead($, `${PLUGIN_DIR}/.claude-plugin/plugin.json`))?.version ?? '')
@@ -7008,7 +7078,7 @@ export const register: Register = (on, options) => {
   on('engine.create', async (_, e, next) => {
     const $ = await next(e)
     const calls = {
-      // Only what dataFolder and storeNamespaceOf read (Claude wants each variable's name written out)
+      // Only what dataFolder, storeNamespaceOf and portableNow read (Claude wants each variable's name written out)
       env: {
         get: (key: string) =>
           key === 'HOME'
@@ -7027,7 +7097,9 @@ export const register: Register = (on, options) => {
                         ? $.env.get('SESSIONS_PLUGIN_SINCE')
                         : key === 'SESSIONS_REGISTRY_DIR'
                           ? $.env.get('SESSIONS_REGISTRY_DIR')
-                          : Promise.resolve(undefined),
+                          : key === 'SESSIONS_PORTABLE'
+                            ? $.env.get('SESSIONS_PORTABLE')
+                            : Promise.resolve(undefined),
       },
       fs: {
         read: (path: string) => $.fs.read(path),
@@ -7044,7 +7116,7 @@ export const register: Register = (on, options) => {
         delete: (key: string) => $.store.delete(key),
         keys: () => $.store.keys(),
       },
-      session: { id: () => $.session.id() },
+      session: { id: () => $.session.id(), info: () => $.session.info() },
     }
     return { ...$, sessions: sessionsApi(calls) }
   })

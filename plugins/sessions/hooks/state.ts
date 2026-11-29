@@ -1293,21 +1293,13 @@ export function refOf(s: { id?: unknown; sessionId: string }): string {
   return typeof s.id === 'string' && s.id ? s.id : `sid:${s.sessionId}`
 }
 
-// The agent a session runs as (`claude --agent <name>`): Claude writes a {"type":"agent-setting","agentSetting":"<name>"}
-// row in the session's transcript when it starts (after custom-title and agent-name when it has a name) and again when
-// it's resumed or restarted (after the messages). rows: the transcript's lines that start that way (a message that
-// quotes one has it escaped, so it never starts a line); the last one says. null when there's none
-export const AGENT_ROW = '{"type":"agent-setting"'
-export function agentFromTranscript(rows: string): string | null {
-  let agent: string | null = null
-  for (const line of rows.split('\n')) {
-    if (!line.startsWith(AGENT_ROW)) continue
-    try {
-      const row = JSON.parse(line)
-      agent = typeof row?.agentSetting === 'string' && row.agentSetting ? row.agentSetting : null
-    } catch {}
-  }
-  return agent
+// /sessions status' line about how long the mod's own start took: to the panel, and its slowest steps (those of 20 ms
+// or more, three at most), so a machine where the start is slow says which step it is
+export function startTimes(steps: readonly { name: string; ms: number }[], toPanel: number): string {
+  const total = steps.reduce((sum, x) => sum + x.ms, 0)
+  const slow = [...steps].filter(x => x.ms >= 20).sort((a, b) => b.ms - a.ms).slice(0, 3)
+  const head = toPanel > 0 ? `${Math.round(toPanel)} ms to the panel, ${Math.round(total)} ms in all` : `${Math.round(total)} ms so far, the panel not yet asked for`
+  return `Start took: ${head}${slow.length ? ` (slowest: ${slow.map(x => `${x.name} ${Math.round(x.ms)} ms`).join(', ')})` : ''}`
 }
 
 // The agent a background session runs as, from its job record's respawnFlags (the flags its restarts replay:

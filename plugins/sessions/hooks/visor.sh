@@ -34,9 +34,13 @@ usable_python() {
   printf '%s' "$py"
 }
 
-# What a viewer turns on, off again: mouse, paste and keyboard modes
+# What a viewer turns on, off again: mouse, focus reports, paste and keyboard modes. Focus reports too: left on, the
+# terminal's "window focused" report is typed into whatever reads next (seen as ^[[I under Claude's own waiting screen).
+# A terminal that doesn't know the two keyboard sequences prints them as text where the cursor is (seen on an old VTE:
+# "<u>4;0m" in the prompt box of the frame that stays on screen), so the cursor is saved before them and the line
+# erased from it after: nothing shows, there or anywhere else
 modes_off() {
-  printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[<u\033[>4;0m'
+  printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l\0337\033[<u\033[>4;0m\0338\033[K'
 }
 
 # The terminal as it was before the first viewer: those modes, the alternate screen, the cursor and echo
