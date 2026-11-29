@@ -500,6 +500,10 @@ export function lintRoster(r: Roster, roleFiles: ReadonlyMap<string, string | nu
     // AskUserQuestion in an instance, so it still asks with decide). No tools line has them all
     const lacking = f.tools === null || f.tools.includes('*') ? [] : ['AskUserQuestion', 'SendMessage'].filter(t => !(f.tools as string[]).includes(t))
     if (lacking.length) warnings.push(`.claude/agents/${agent}.md: its tools don't list ${lacking.join(' or ')}: add ${lacking.length > 1 ? 'them' : 'it'}, or s and u in the panel can't ask that session (the stop or restart is asked there and answered back)`)
+    // A tools line without ToolSearch turns Claude's tool search off in that session: the tools it loads only when one is
+    // needed come in full in every request instead (measured on the solo owner role, Claude 2.1.332: 15.2k tokens a
+    // request against 11.9k with ToolSearch listed). Nothing breaks without it; it costs
+    if (f.tools !== null && !f.tools.includes('*') && !f.tools.includes('ToolSearch')) warnings.push(`.claude/agents/${agent}.md: its tools don't list ToolSearch: add it, or every request of its instances carries in full the tools Claude loads only when one is needed (fleet's send, slot, run and confirm, and some of Claude's own; about 3,000 tokens a request in a test)`)
   }
   for (const i of instances) {
     if (i.model !== null && !priceOf(i.model)) warnings.push(`"${i.name}": no price known for the model "${i.model}": the forecast leaves it out`)

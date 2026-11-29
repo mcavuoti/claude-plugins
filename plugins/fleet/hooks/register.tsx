@@ -1756,12 +1756,15 @@ async function offer($: any) {
     whyNot = "this isn't a background session: here the model asks with AskUserQuestion, and fleet records the answers"
     return
   }
+  // decide is in every request (every role asks with it); send, slot and run, which few instances call, wait for the
+  // model's tool search, as confirm does: what names them (a refusal, the role, the context) is how it finds them. A
+  // role whose tools line doesn't list ToolSearch has no tool search, and gets them all in full (the roster's lint says so)
   await Promise.all([
     taste,
     $.tool.register({ name: 'decide', description: DECIDE_DESCRIPTION, inputSchema: DECIDE_SCHEMA as any, isDeferred: false }),
-    $.tool.register({ name: 'send', description: SEND_DESCRIPTION, inputSchema: SEND_SCHEMA as any, isDeferred: false }),
-    $.tool.register({ name: 'slot', description: SLOT_DESCRIPTION, inputSchema: SLOT_SCHEMA as any, isDeferred: false }),
-    $.tool.register({ name: 'run', description: RUN_DESCRIPTION, inputSchema: RUN_SCHEMA as any, isDeferred: false }),
+    $.tool.register({ name: 'send', description: SEND_DESCRIPTION, inputSchema: SEND_SCHEMA as any, isDeferred: true }),
+    $.tool.register({ name: 'slot', description: SLOT_DESCRIPTION, inputSchema: SLOT_SCHEMA as any, isDeferred: true }),
+    $.tool.register({ name: 'run', description: RUN_DESCRIPTION, inputSchema: RUN_SCHEMA as any, isDeferred: true }),
   ])
   offered = true
   whyNot = ''
