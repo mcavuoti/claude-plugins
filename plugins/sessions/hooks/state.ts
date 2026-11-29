@@ -1293,6 +1293,15 @@ export function refOf(s: { id?: unknown; sessionId: string }): string {
   return typeof s.id === 'string' && s.id ? s.id : `sid:${s.sessionId}`
 }
 
+// /sessions status' line about how long the mod's own start took: to the panel, and its slowest steps (those of 20 ms
+// or more, three at most), so a machine where the start is slow says which step it is
+export function startTimes(steps: readonly { name: string; ms: number }[], toPanel: number): string {
+  const total = steps.reduce((sum, x) => sum + x.ms, 0)
+  const slow = [...steps].filter(x => x.ms >= 20).sort((a, b) => b.ms - a.ms).slice(0, 3)
+  const head = toPanel > 0 ? `${Math.round(toPanel)} ms to the panel, ${Math.round(total)} ms in all` : `${Math.round(total)} ms so far, the panel not yet asked for`
+  return `Start took: ${head}${slow.length ? ` (slowest: ${slow.map(x => `${x.name} ${Math.round(x.ms)} ms`).join(', ')})` : ''}`
+}
+
 // The agent a background session runs as, from its job record's respawnFlags (the flags its restarts replay:
 // `--agent <name>` or `--agent=<name>`, checked on 2.1.319): null when they name none. The text after a flag that takes
 // any text (a name, settings, a prompt) is never read as a flag

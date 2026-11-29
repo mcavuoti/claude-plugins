@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { buildNotice, heartbeatText, labelMinute, listedLaunchers, listHolds, listSignature, LIST_MIN_MS, LIST_QUIET_MS, nextSeenCheck, parseNotice, parseShowing, parseWindows, planSwitch, sameData, showingRuns, showingText, usageSummaryOf, windowTargetText, withShowing, type Showing } from '../hooks/state'
+import { buildNotice, heartbeatText, labelMinute, listedLaunchers, listHolds, listSignature, LIST_MIN_MS, LIST_QUIET_MS, nextSeenCheck, parseNotice, parseShowing, parseWindows, planSwitch, sameData, showingRuns, showingText, startTimes, usageSummaryOf, windowTargetText, withShowing, type Showing } from '../hooks/state'
 import { TERMINAL } from '../hooks/platform/macos'
 import { COMMAND, DATA, HOURS, ROOT, SID, SLOW, startSession, world, type World } from './world'
 
@@ -705,16 +705,28 @@ test('Enter on a stopped session whose panel never answers: the window switches 
   await ui.unmount()
 })
 
-test('Enter on a stopped session that never comes up: the window goes to it after the wait, for Claude to show the rest', SLOW, async ($, on) => {
-  const { sessions, onRun } = stoppedBravo({ value: false })
+test('Enter on a stopped session: what says it is ready is its heartbeat alone, with no listing of sessions asked for while it wakes', async ($, on) => {
+  const { sessions, onRun } = stoppedBravo({ value: true })
   const w = world(on, { list: sessions, onRun })
-  const { ui } = await enterOnStopped($, w, on)
-  await w.clock.advance(15000)
+  const { ui, from } = await enterOnStopped($, w, on)
+  await w.clock.advance(1000)
+  // An old heartbeat (the process that stopped) says nothing
+  w.files.set(`${DATA}/alive/${BRAVO}`, heartbeatText({ pid: 4243, at: w.clock.now() - 3600000, version: '0.13.2', via: 'session.start' }))
+  await w.clock.advance(500)
   expect(w.files.get(WINDOW)).toBe(undefined)
-  await w.clock.advance(6000)
+  expect(w.runs.slice(from).filter(a => a[0] === '/bin/claude' && a[1] === 'agents')).toEqual([])
+  // One written since the wake was asked does, within a twentieth of a second
+  w.files.set(`${DATA}/alive/${BRAVO}`, heartbeatText({ pid: 5000, at: w.clock.now(), version: '0.13.2', via: 'session.start' }))
+  await w.clock.advance(60)
   await w.clock.settle()
   expect(w.files.get(WINDOW)).toContain('id=bbbbbbbb\n')
   await ui.unmount()
+})
+
+test('startTimes: how long the start took to the panel, and its slowest steps', () => {
+  const steps = [{ name: 'session id', ms: 4 }, { name: 'folders', ms: 61 }, { name: 'claude and platform', ms: 240 }, { name: 'state', ms: 19 }, { name: 'heartbeat', ms: 30 }, { name: 'panel', ms: 25 }]
+  expect(startTimes(steps, 390)).toBe('Start took: 390 ms to the panel, 379 ms in all (slowest: claude and platform 240 ms, folders 61 ms, heartbeat 30 ms)')
+  expect(startTimes([{ name: 'session id', ms: 4 }], 0)).toBe('Start took: 4 ms so far, the panel not yet asked for')
 })
 
 test('another switch asked while a stopped session wakes takes the window, and the woken one does not take it back', async ($, on) => {

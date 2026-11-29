@@ -62,6 +62,7 @@ import {
   askRejection,
   UNSHOWN,
   reconcilePins,
+  startTimes,
   adoptAutoPins,
   keepPluginPins,
   pluginPinChange,
@@ -403,6 +404,9 @@ let seenCheck = true
 let reloadTriedFor = ''
 let watchRefusedFor = ''
 const startProblems: string[] = []
+// How long each step of the start took, in order, and from the start to the panel being asked for (0: not yet)
+const startSteps: { name: string; ms: number }[] = []
+let startToPanel = 0
 
 // ---- Push (watch.ts, leader.ts) ----
 // Where the watched files are; the sessions as Claude's files show them (null until the mod starts); live: the engine
@@ -4798,40 +4802,48 @@ function peerRow(sessionId: string, carried: Record<string, unknown> = {}): Row 
 }
 
 // A stopped background session the person goes to is woken before the window moves (claude respawn), and the window
-// switches once it runs and its panel answers. Left to `claude attach`, the wake is shown in the window instead, one
-// screen after another: "Waking session…" over the last frame, "Session is starting, showing its transcript until
-// then", the session with no panel yet, then its panel (0.9 s for a small session on a fast machine, seconds for a
-// long one). Meanwhile the person stays where they are, told once what's coming. WAKE_SHOW_MS at most for it to run,
-// then WAKE_PANEL_MS more for its panel (a session with no mod never answers); past either, or when the respawn
-// fails, the window switches anyway and Claude shows the rest. One wake at a time: another switch asked meanwhile
-// takes the window, and the woken session just stays running (false)
+// switches once its panel answers. Left to `claude attach`, the wake is shown in the window instead, one screen after
+// another: "Waking session…" over the last frame, "Session is starting, showing its transcript until then", the
+// session with no panel yet, then its panel (0.9 s for a small session on a fast machine, seconds for a long one).
+// Meanwhile the person stays where they are, told once what's coming. What says it's ready is its heartbeat, written
+// since the wake was asked (its new process's mod is up, a moment before its panel opens): one small file, looked at
+// every WAKE_POLL_MS while the respawn command still runs, with no listing of sessions. A session with no mod never
+// writes one: the window goes WAKE_PANEL_MS after the respawn command ended well (it ends once the session runs), at
+// once when it failed, and WAKE_SHOW_MS after the ask whatever happened; Claude shows the rest. One wake at a time:
+// another switch asked meanwhile takes the window, and the woken session just stays running (false)
 const WAKE_SHOW_MS = 20000
 const WAKE_PANEL_MS = 3000
-const WAKE_POLL_MS = 200
+const WAKE_POLL_MS = 50
 let wakingFor = ''
 async function wakeBeforeSwitch($: any, f: Row): Promise<boolean> {
   if (!f.id) return true
+  const id = f.id
   wakingFor = f.sessionId
   $.ui.toast(`Waking “${f.title}”: this window goes to it once it runs`)
-  const done = await run($, [claude, 'respawn', f.id])
-  debugLine($, `switch: “${f.title}” was stopped, respawn ${done.exitCode === 0 ? 'asked' : 'failed'}`)
-  if (done.exitCode !== 0) return wakingFor === f.sessionId
-  await invalidateList($)
   const from = await $.clock.now()
-  let ranAt = 0
-  for (;;) {
+  let ended = 0
+  let failed = false
+  bg(
+    (async () => {
+      const done = await run($, [claude, 'respawn', id])
+      if (done.exitCode === 0) ended = await $.clock.now()
+      else failed = true
+      debugLine($, `switch: “${f.title}” was stopped, respawn ${failed ? 'failed' : `ended after ${ended - from} ms`}`)
+      await invalidateList($)
+    })(),
+  )
+  let why = ''
+  while (!why) {
     await $.clock.sleep(WAKE_POLL_MS)
     if (wakingFor !== f.sessionId) return false
     const now = await $.clock.now()
-    const list = await officialList($, 0)
-    const s = Array.isArray(list) ? list.find(x => x.sessionId === f.sessionId && x.pid) : undefined
-    if (s) {
-      ranAt ||= now
-      const beat = (await readHeartbeats($, [f.sessionId]))[f.sessionId] ?? null
-      if (heartbeatStatus(beat, s.pid, now) === 'ok' || now - ranAt >= WAKE_PANEL_MS) break
-    } else if (now - from >= WAKE_SHOW_MS) break
+    const beat = (await readHeartbeats($, [f.sessionId]))[f.sessionId]
+    if (beat && beat.at >= from) why = `its panel answers after ${now - from} ms`
+    else if (failed) why = 'the respawn failed'
+    else if (ended && now - ended >= WAKE_PANEL_MS) why = `it runs, and no panel answered in ${WAKE_PANEL_MS} ms`
+    else if (now - from >= WAKE_SHOW_MS) why = `nothing came in ${WAKE_SHOW_MS} ms`
   }
-  debugLine($, `switch: “${f.title}” ${ranAt ? `runs after ${ranAt - from} ms` : `isn't running after ${WAKE_SHOW_MS} ms`}; the window goes to it`)
+  debugLine($, `switch: “${f.title}”: ${why}; the window goes to it`)
   bg(requestRefresh($, false))
   return wakingFor === f.sessionId
 }
@@ -6213,6 +6225,7 @@ async function statusText($: any): Promise<string> {
   const apart = await apartText($)
   if (apart) lines.push(apart)
   if (startProblems.length) lines.push(`Start problems: ${startProblems.join('; ')}`)
+  if (startSteps.length) lines.push(startTimes(startSteps, startToPanel))
   // A requirement: its own watch (where no SessionStart comes), ccc and the token usage run on it
   if (!(await usablePython($))) {
     lines.push("Problem: python3 isn't usable here, and the plugin needs it (its own file watch where no SessionStart reaches it, ccc, token usage): install it (on a Mac, the developer tools: xcode-select --install)")
@@ -6897,6 +6910,7 @@ async function start($: any) {
     startedAt = await $.clock.now()
   } catch {}
   const step = async (name: string, body: () => Promise<unknown>) => {
+    const began = await $.clock.now()
     try {
       await body()
       debugLine($, `start (${startedVia}): ${name}`)
@@ -6904,6 +6918,9 @@ async function start($: any) {
       startProblems.push(`${name}: ${String(err).slice(0, 200)}`)
       debugLine($, `start (${startedVia}): ${name} failed: ${String(err).slice(0, 200)}`)
     }
+    const ended = await $.clock.now()
+    startSteps.push({ name, ms: ended - began })
+    if (name === 'panel') startToPanel = ended - startedAt
   }
   await step('session id', async () => {
     myId = String(await $.session.id())
