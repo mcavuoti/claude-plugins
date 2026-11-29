@@ -934,7 +934,7 @@ async function idleTenMinutes($: any, on: any, lead: boolean) {
     watches.onRun(argv)
     if (String(argv[1]).endsWith('/usage.py')) summary()
   }
-  const w: World = world(countingWaits(on, waits), { list: listed(SESSIONS), python: PYTHON, onRun, transcript: '', store: { startSkipped: { at: 1 } } })
+  const w: World = world(countingWaits(on, waits), { list: listed(SESSIONS), python: PYTHON, onRun, store: { startSkipped: { at: 1 } } })
   for (const s of SESSIONS) registryFile(w, s)
   const others = () => {
     w.write(`${DATA}/alive/${BRAVO}`, heartbeatText({ pid: 4243, at: w.clock.now(), version: '0.18.5', via: 'session.start', root: ROOT }))

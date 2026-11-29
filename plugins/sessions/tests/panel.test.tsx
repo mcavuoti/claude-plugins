@@ -54,7 +54,6 @@ import {
   adoptAutoPins,
   reloadDecision,
   refOf,
-  agentFromTranscript,
   groupRows,
   foldRows,
   drawPlan,
@@ -782,16 +781,6 @@ test('refs: the official short id, or sid:<sessionId> for a regular session (it 
   expect(refOf({ id: 'aaaaaaaa', sessionId: 'aaaaaaaa-0000' })).toBe('aaaaaaaa')
   expect(refOf({ sessionId: 'cccccccc-0000' })).toBe('sid:cccccccc-0000')
   expect(refOf({ id: '', sessionId: 'cccccccc-0000' })).toBe('sid:cccccccc-0000')
-})
-
-test("agent: the transcript's last agent-setting row, and only a row that is one", () => {
-  expect(agentFromTranscript('{"type":"agent-setting","agentSetting":"scout","sessionId":"x"}\n')).toBe('scout')
-  // Written again when the session is resumed or restarted: the last one says
-  expect(agentFromTranscript('{"type":"agent-setting","agentSetting":"scout"}\n{"type":"agent-setting","agentSetting":"judge"}')).toBe('judge')
-  // A message that mentions one isn't one
-  expect(agentFromTranscript('{"parentUuid":null,"type":"user","message":{"content":"{\\"type\\":\\"agent-setting\\",\\"agentSetting\\":\\"x\\"}"}}')).toBe(null)
-  expect(agentFromTranscript('{"type":"agent-setting"')).toBe(null)
-  expect(agentFromTranscript('')).toBe(null)
 })
 
 // Rows as groupRows needs them: a ref, a color and a title

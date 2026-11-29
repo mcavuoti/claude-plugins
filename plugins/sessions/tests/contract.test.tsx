@@ -84,12 +84,12 @@ test("watchCommand: the watcher's command over absolute paths, with kqueue on ma
   const w = world(on, { python: PYTHON })
   const r = await call($, 'watchCommand', { paths: WATCHED })
   expect(r).toEqual({ ok: true, argv: [PYTHON, expect.stringMatching(/^\/.*\/hooks\/watcher\.py$/), 'watch-paths', '--how', 'kqueue', '--depth', '0', ...WATCHED], how: 'kqueue' })
-  // Only its lookups ran (the system, python3), from a folder that exists; nothing was started
-  expect(w.runs.length).toBe(2)
+  // Only its lookup of python3 ran (the system is asked of Claude), from a folder that exists; nothing was started
+  expect(w.runs.length).toBe(1)
   expect(w.runs.every(a => a[0] === '/bin/sh')).toBe(true)
   expect(w.cwds.every(c => c !== undefined && w.dirs.has(c))).toBe(true)
   expect(await call($, 'watchCommand', { paths: [WATCHED[0]] })).toMatchObject({ ok: true, argv: [PYTHON, r.argv[1], 'watch-paths', '--how', 'kqueue', '--depth', '0', WATCHED[0]] })
-  expect(w.runs.length).toBe(2)
+  expect(w.runs.length).toBe(1)
   await startSession($, w)
   expect(await call($, 'watchCommand', { paths: WATCHED })).toEqual(r)
   expect(spawned).toEqual([])
@@ -115,6 +115,13 @@ test("watchCommand: the watcher's command over absolute paths, with kqueue on ma
 test('watchCommand: inotify on Linux', WITH_PROBE, async ($, on) => {
   world(on, { system: 'Linux', python: PYTHON })
   expect(await call($, 'watchCommand', { paths: WATCHED })).toEqual({ ok: true, argv: [PYTHON, expect.stringMatching(/\/hooks\/watcher\.py$/), 'watch-paths', '--how', 'inotify', '--depth', '0', ...WATCHED], how: 'inotify' })
+})
+
+test('watchCommand: a test session that asks for the Linux code on a Mac gets it (SESSIONS_PORTABLE=1)', WITH_PROBE, async ($, on) => {
+  const w = world(on, { python: PYTHON, env: { SESSIONS_PORTABLE: '1' } })
+  expect((await call($, 'watchCommand', { paths: WATCHED })).how).toBe('inotify')
+  // The system was asked of Claude: no uname ran
+  expect(w.runs.some(argv => argv.some(a => String(a).includes('uname')))).toBe(false)
 })
 
 test('watchCommand: without a usable python3, no-python', WITH_PROBE, async ($, on) => {
@@ -175,14 +182,14 @@ test('status: a session done and unseen is idle, whoever started its last turn; 
   ])
 })
 
-test("agent: the transcript's first row says which agent the session runs as", WITH_PROBE, async ($, on) => {
-  const w = world(on, { transcript: `{"type":"agent-setting","agentSetting":"scout","sessionId":"${SID}"}\n{"type":"user"` })
+test('agent: the agent the session runs as is what Claude says, with no process started for it', WITH_PROBE, async ($, on) => {
+  const w = world(on, { agent: 'scout' })
   await startSession($, w)
   expect((await call($, 'current')).agent).toBe('scout')
   expect((w.store.get(`state:${SID}`) as any)?.agent).toBe('scout')
-  // After /clear the new conversation's transcript doesn't name it, but the process still runs as it
+  expect(w.runs.some(argv => argv.some(a => String(a).includes('agent-setting') || String(a).includes('uname')))).toBe(false)
+  // After /clear the process still runs as it
   const NEW = 'dddddddd-0000-0000-0000-000000000000'
-  w.transcript.value = `{"type":"custom-title","customTitle":"one"}\n{"type":"user","message":{}}`
   await $.session.end({ reason: 'clear', sessionId: SID } as any)
   w.id.value = NEW
   await w.clock.advance(16000)

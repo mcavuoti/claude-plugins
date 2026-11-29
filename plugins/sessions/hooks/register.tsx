@@ -24,9 +24,7 @@ import type {
 import {
   HEARTBEAT_FRESH_MS,
   abbreviate,
-  AGENT_ROW,
   agentFromFlags,
-  agentFromTranscript,
   assignChange,
   formatUsd,
   limitsText,
@@ -300,7 +298,7 @@ let projectRows: Row[] = []
 // The sections (sections.json) as the last refresh read them, and why they couldn't be read (shown as the notice)
 let sectionsNow: SectionsView = NO_SECTIONS
 let sectionsProblem = ''
-// The agent this session runs as (`claude --agent`), read once per session id from its transcript (agentFor)
+// The agent this session runs as (`claude --agent`), as Claude says it (readAgent), and the session id it was read for
 let myAgent: string | null = null
 let agentFor = ''
 // The f filter: on (the person's choice, shared by every session through the store key waitingOnly) and who's in it
@@ -348,9 +346,23 @@ let installedVersion = ''
 // (platformChosen); a $.sessions method called before it chooses it then (ownPlatform), the same way
 let platform: Platform = macos
 let platformChosen = false
+// The system Claude says it runs on, asked of Claude itself (no process started); '' when it doesn't say
+async function systemNow($: any): Promise<string> {
+  try {
+    return String((await $.session.info())?.platform ?? '')
+  } catch {
+    return ''
+  }
+}
+
+// A test session that asks for the Linux code on a Mac (SESSIONS_PORTABLE=1 in its --settings env)
+async function portableNow($: any): Promise<boolean> {
+  return String((await $.env.get('SESSIONS_PORTABLE')) ?? '') === '1'
+}
+
 async function ownPlatform($: any): Promise<Platform> {
   if (!platformChosen) {
-    platform = await choosePlatform(sys($))
+    platform = await choosePlatform(sys($), await systemNow($), await portableNow($))
     platformChosen = true
   }
   return platform
@@ -4785,15 +4797,58 @@ function peerRow(sessionId: string, carried: Record<string, unknown> = {}): Row 
   }
 }
 
+// A stopped background session the person goes to is woken before the window moves (claude respawn), and the window
+// switches once it runs and its panel answers. Left to `claude attach`, the wake is shown in the window instead, one
+// screen after another: "Waking session…" over the last frame, "Session is starting, showing its transcript until
+// then", the session with no panel yet, then its panel (0.9 s for a small session on a fast machine, seconds for a
+// long one). Meanwhile the person stays where they are, told once what's coming. WAKE_SHOW_MS at most for it to run,
+// then WAKE_PANEL_MS more for its panel (a session with no mod never answers); past either, or when the respawn
+// fails, the window switches anyway and Claude shows the rest. One wake at a time: another switch asked meanwhile
+// takes the window, and the woken session just stays running (false)
+const WAKE_SHOW_MS = 20000
+const WAKE_PANEL_MS = 3000
+const WAKE_POLL_MS = 200
+let wakingFor = ''
+async function wakeBeforeSwitch($: any, f: Row): Promise<boolean> {
+  if (!f.id) return true
+  wakingFor = f.sessionId
+  $.ui.toast(`Waking “${f.title}”: this window goes to it once it runs`)
+  const done = await run($, [claude, 'respawn', f.id])
+  debugLine($, `switch: “${f.title}” was stopped, respawn ${done.exitCode === 0 ? 'asked' : 'failed'}`)
+  if (done.exitCode !== 0) return wakingFor === f.sessionId
+  await invalidateList($)
+  const from = await $.clock.now()
+  let ranAt = 0
+  for (;;) {
+    await $.clock.sleep(WAKE_POLL_MS)
+    if (wakingFor !== f.sessionId) return false
+    const now = await $.clock.now()
+    const list = await officialList($, 0)
+    const s = Array.isArray(list) ? list.find(x => x.sessionId === f.sessionId && x.pid) : undefined
+    if (s) {
+      ranAt ||= now
+      const beat = (await readHeartbeats($, [f.sessionId]))[f.sessionId] ?? null
+      if (heartbeatStatus(beat, s.pid, now) === 'ok' || now - ranAt >= WAKE_PANEL_MS) break
+    } else if (now - from >= WAKE_SHOW_MS) break
+  }
+  debugLine($, `switch: “${f.title}” ${ranAt ? `runs after ${ranAt - from} ms` : `isn't running after ${WAKE_SHOW_MS} ms`}; the window goes to it`)
+  bg(requestRefresh($, false))
+  return wakingFor === f.sessionId
+}
+
 // Switches the front window to another session. With notifyFocus set to false, the target isn't told you arrived
 // (when it's about to show a question, or when it'll take the keyboard itself afterwards). From a window opened with
 // ccc, by what its launcher publishes (switchByLaunchers: one file, no ps of every process, no question to Terminal);
 // else one ps serves the whole switch (which window is this one, which shows the target, the viewer to close). Nothing
-// waits before the viewer is told to end or closed: the notice that tells the target you arrived and this panel's
-// release of the keyboard go once the window went (the target takes the keyboard with no window attached too, and
-// gets it when the window attaches)
+// waits before the viewer is told to end or closed, but a stopped target's wake (wakeBeforeSwitch): the notice that
+// tells the target you arrived and this panel's release of the keyboard go once the window went (the target takes the
+// keyboard with no window attached too, and gets it when the window attaches)
 async function jump($: any, f: Row, notifyFocus = true): Promise<boolean> {
   if (f.current) return false
+  // A stopped one is woken first; a switch asked while that waits takes the window instead
+  if (f.background && f.color === 'gray') {
+    if (!(await wakeBeforeSwitch($, f))) return false
+  } else wakingFor = ''
   // If the jump was made with the keyboard in the panel (Enter), the target session receives you with the focus on its
   // panel ('focus'); made without it (a click on the row), the keyboard stays where it is and the target only marks
   // what it answered seen ('seen'). Either way you're looking at it now. When leaving, this session's panel releases
@@ -5565,17 +5620,16 @@ function truncate(text: string, width: number): string {
   return chars.length <= width ? text : `${chars.slice(0, Math.max(1, width - 1)).join('')}…`
 }
 
-// The agent this session runs as: its transcript's agent-setting rows (agentFromTranscript), from
-// ~/.claude/projects/<folder>/<sessionId>.jsonl, with grep (no model, no tokens). Once per session id (until the
-// transcript exists, on every beat). After /clear the new transcript doesn't name the agent: rebind carries a known one
-// over
+// The agent this session runs as, as Claude says it ($.session.info's agentType: there from session.start, in a
+// background session too, and the same after /clear and after a restart; checked on 2.1.332). A call inside Claude,
+// with no process started, made with the chores; where it fails, what was known stays
 async function readAgent($: any) {
-  if (!myId || !home || agentFor === myId) return
-  const script = 'for f in "$1"/*/"$2".jsonl; do if [ -f "$f" ]; then grep -e "^$3" "$f" | tail -n 3; exit 0; fi; done; exit 1'
-  const r = await runSafe($, ['/bin/sh', '-c', script, 'sh', `${home}/.claude/projects`, myId, AGENT_ROW])
-  if (r.exitCode !== 0) return
-  agentFor = myId
-  myAgent = agentFromTranscript(r.stdout)
+  if (!myId) return
+  try {
+    const agent = (await $.session.info())?.agentType
+    myAgent = typeof agent === 'string' && agent ? agent : null
+    agentFor = myId
+  } catch {}
 }
 
 // Each session publishes its model and the % of context used (the same as the status line), the agent it runs as, its
@@ -5976,9 +6030,8 @@ async function rebind($: any) {
   myId = id
   debugLine($, `rebind: ${old} → ${id}`)
   // The short id stays what the official list says (myShortId): the refresh below sets it. The process runs as the same
-  // agent, but the new conversation's transcript doesn't say so (no agent-setting row after /clear): a known agent
-  // carries over; with none, the new transcript is read
-  if (agentFor === old && myAgent) agentFor = id
+  // agent: what's known carries over to the new id until the chores ask again
+  if (agentFor === old) agentFor = id
   const previous = await readState($, old)
   const existing = await readState($, id)
   const now = await $.clock.now()
@@ -6897,7 +6950,7 @@ async function start($: any) {
     const fixed = await $.env.get('SESSIONS_CLAUDE')
     const which = fixed ? { exitCode: 0, stdout: fixed } : await runSafe($, ['/bin/sh', '-lc', 'command -v claude'])
     if (which.exitCode === 0 && which.stdout.trim()) claude = which.stdout.trim()
-    platform = await choosePlatform(sys($))
+    platform = await choosePlatform(sys($), await systemNow($), await portableNow($))
     platformChosen = true
     try {
       modVersion = String(JSON.parse(await fsRead($, `${PLUGIN_DIR}/.claude-plugin/plugin.json`))?.version ?? '')
@@ -7008,7 +7061,7 @@ export const register: Register = (on, options) => {
   on('engine.create', async (_, e, next) => {
     const $ = await next(e)
     const calls = {
-      // Only what dataFolder and storeNamespaceOf read (Claude wants each variable's name written out)
+      // Only what dataFolder, storeNamespaceOf and portableNow read (Claude wants each variable's name written out)
       env: {
         get: (key: string) =>
           key === 'HOME'
@@ -7027,7 +7080,9 @@ export const register: Register = (on, options) => {
                         ? $.env.get('SESSIONS_PLUGIN_SINCE')
                         : key === 'SESSIONS_REGISTRY_DIR'
                           ? $.env.get('SESSIONS_REGISTRY_DIR')
-                          : Promise.resolve(undefined),
+                          : key === 'SESSIONS_PORTABLE'
+                            ? $.env.get('SESSIONS_PORTABLE')
+                            : Promise.resolve(undefined),
       },
       fs: {
         read: (path: string) => $.fs.read(path),
@@ -7044,7 +7099,7 @@ export const register: Register = (on, options) => {
         delete: (key: string) => $.store.delete(key),
         keys: () => $.store.keys(),
       },
-      session: { id: () => $.session.id() },
+      session: { id: () => $.session.id(), info: () => $.session.info() },
     }
     return { ...$, sessions: sessionsApi(calls) }
   })

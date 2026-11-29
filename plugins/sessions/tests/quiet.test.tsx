@@ -643,6 +643,99 @@ for (const system of ['Darwin', 'Linux']) {
   })
 }
 
+// Enter on a stopped session: the wake is asked before the window moves, so the window never shows Claude's own
+// waiting screens ("Waking session…", "Session is starting…", the session with no panel yet)
+const CHARLIE = 'cccccccc-0000-0000-0000-000000000000'
+const WINDOW = `${DATA}/windows/_dev_ttys001`
+async function enterOnStopped($: any, w: World, on: any) {
+  on('session.send', () => ({ isDelivered: true }))
+  w.ps.value = psOf(ME)
+  launched(w, ME)
+  await startSession($, w)
+  await w.clock.advance(4000)
+  w.panes.find((p: any) => p.id === 'sessions').isFocused = true
+  const ui = await $.ui.mount({ ...PANEL, props: { ...PANEL.props, isFocused: true } })
+  const from = w.runs.length
+  await ui.press({ key: `s:${BRAVO}` })
+  return { ui, from }
+}
+function stoppedBravo(up: { value: boolean }, more: any[] = []) {
+  const sessions: any[] = [
+    { id: 'aaaaaaaa', sessionId: SID, cwd: ROOT, kind: 'background', status: 'idle', pid: 4242, name: 'alpha' },
+    { id: 'bbbbbbbb', sessionId: BRAVO, cwd: ROOT, kind: 'background', name: 'bravo' },
+    ...more,
+  ]
+  // A respawn brings the session up in the list claude agents answers
+  const onRun = (a: readonly string[]) => {
+    if (a[0] === '/bin/claude' && a[1] === 'respawn' && up.value) Object.assign(sessions[1], { pid: 5000, status: 'idle' })
+  }
+  return { sessions, onRun }
+}
+
+test('Enter on a stopped session: it is woken first, and the window switches once it runs and its panel answers', async ($, on) => {
+  const { sessions, onRun } = stoppedBravo({ value: true })
+  const w = world(on, { list: sessions, onRun })
+  const { ui, from } = await enterOnStopped($, w, on)
+  await w.clock.advance(100)
+  // Asked to restart, said once, and the window stays where it is
+  expect(w.runs.slice(from).filter(a => a[1] === 'respawn')).toEqual([['/bin/claude', 'respawn', 'bbbbbbbb']])
+  expect(w.toasts.at(-1)).toBe('Waking “bravo”: this window goes to it once it runs')
+  expect(w.files.get(WINDOW)).toBe(undefined)
+  // It runs, with no panel yet: still here
+  await w.clock.advance(1000)
+  expect(w.files.get(WINDOW)).toBe(undefined)
+  // Its panel answers (the new process's heartbeat): the window goes
+  w.files.set(`${DATA}/alive/${BRAVO}`, heartbeatText({ pid: 5000, at: w.clock.now() + 600000, version: '0.13.2', via: 'session.start' }))
+  await w.clock.advance(500)
+  await w.clock.settle()
+  expect(w.files.get(WINDOW)).toBe(windowTargetText({ command: 'attach', id: 'bbbbbbbb', title: 'bravo', end: true }))
+  expect(w.runs.slice(from).filter(a => a[1] === 'respawn')).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('Enter on a stopped session whose panel never answers: the window switches a moment after it runs', async ($, on) => {
+  const { sessions, onRun } = stoppedBravo({ value: true })
+  const w = world(on, { list: sessions, onRun })
+  const { ui } = await enterOnStopped($, w, on)
+  await w.clock.advance(2500)
+  expect(w.files.get(WINDOW)).toBe(undefined)
+  await w.clock.advance(1500)
+  await w.clock.settle()
+  expect(w.files.get(WINDOW)).toContain('id=bbbbbbbb\n')
+  await ui.unmount()
+})
+
+test('Enter on a stopped session that never comes up: the window goes to it after the wait, for Claude to show the rest', SLOW, async ($, on) => {
+  const { sessions, onRun } = stoppedBravo({ value: false })
+  const w = world(on, { list: sessions, onRun })
+  const { ui } = await enterOnStopped($, w, on)
+  await w.clock.advance(15000)
+  expect(w.files.get(WINDOW)).toBe(undefined)
+  await w.clock.advance(6000)
+  await w.clock.settle()
+  expect(w.files.get(WINDOW)).toContain('id=bbbbbbbb\n')
+  await ui.unmount()
+})
+
+test('another switch asked while a stopped session wakes takes the window, and the woken one does not take it back', async ($, on) => {
+  const { sessions, onRun } = stoppedBravo({ value: false }, [{ id: 'cccccccc', sessionId: CHARLIE, cwd: ROOT, kind: 'background', status: 'idle', pid: 4244, name: 'charlie' }])
+  const w = world(on, { list: sessions, onRun })
+  w.files.set(`${DATA}/alive/${CHARLIE}`, heartbeatText({ pid: 4244, at: 1_000_000_000 + 600000, version: '0.13.2', via: 'session.start' }))
+  const { ui } = await enterOnStopped($, w, on)
+  await w.clock.advance(600)
+  expect(w.files.get(WINDOW)).toBe(undefined)
+  await ui.press({ key: `s:${CHARLIE}` })
+  await w.clock.advance(300)
+  expect(w.files.get(WINDOW)).toContain('id=cccccccc\n')
+  // bravo comes up afterwards: it stays running, and the window stays with charlie
+  Object.assign(sessions[1], { pid: 5000, status: 'idle' })
+  w.files.set(`${DATA}/alive/${BRAVO}`, heartbeatText({ pid: 5000, at: w.clock.now() + 600000, version: '0.13.2', via: 'session.start' }))
+  await w.clock.advance(5000)
+  await w.clock.settle()
+  expect(w.files.get(WINDOW)).toContain('id=cccccccc\n')
+  await ui.unmount()
+})
+
 test('a .showing its launcher left behind (its processes gone): checked, both files go, and the usual way switches the window (ps, the window in front, kill)', async ($, on) => {
   const w = world(on, { list: list() })
   launched(w, shows('/dev/ttys001', 'aaaaaaaa', 300))
